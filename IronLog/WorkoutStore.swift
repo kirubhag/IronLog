@@ -26,6 +26,7 @@ struct ActiveWorkout: Codable {
     /// Optional so a workout saved by an older version still decodes.
     var kind: WorkoutKind?
     var distanceMeters: Double?
+    var distanceSourceRaw: String?
 
     var workoutKind: WorkoutKind { kind ?? .strength }
     var totalSets: Int { exercises.reduce(0) { $0 + $1.sets.count } }
@@ -78,8 +79,9 @@ final class WorkoutStore: ObservableObject {
         active = ActiveWorkout(title: kind.name, kind: kind)
     }
 
-    func setDistance(meters: Double?) {
+    func setDistance(meters: Double?, source: WorkoutDataSource = .manual) {
         active?.distanceMeters = meters
+        active?.distanceSourceRaw = source.rawValue
     }
 
     func add(_ exercise: Exercise, context: ModelContext) {
@@ -115,7 +117,7 @@ final class WorkoutStore: ObservableObject {
         )
         if let meters = workout.distanceMeters, meters > 0, kind.tracksDistance {
             session.distanceMeters = meters
-            session.dataSource = .manual
+            session.dataSource = workout.distanceSourceRaw.flatMap(WorkoutDataSource.init) ?? .manual
         }
         session.needsHealthSync = syncToHealth
         context.insert(session)

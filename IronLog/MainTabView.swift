@@ -30,6 +30,8 @@ struct MainTabView: View {
     @EnvironmentObject private var toast: ToastCenter
     @Environment(\.modelContext) private var context
     @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var tracker = PhoneTracker()
+    @AppStorage("phoneTracking") private var phoneTracking = true
     @State private var tab = AppTab.home
 
     var body: some View {
@@ -57,6 +59,19 @@ struct MainTabView: View {
             ProfileView()
                 .tabItem { Label("Profile", systemImage: "person.fill") }
                 .tag(AppTab.profile)
+        }
+        .environmentObject(tracker)
+        // Lives here so distance keeps counting when you switch tabs.
+        .task(id: "\(workout.active?.startedAt.timeIntervalSince1970 ?? 0)-\(phoneTracking)") {
+            if let active = workout.active, phoneTracking, !active.workoutKind.isStrength {
+                tracker.start(kind: active.workoutKind, since: active.startedAt, base: active.distanceMeters ?? 0)
+            } else {
+                tracker.stop()
+            }
+        }
+        .onChange(of: tracker.meters) { _, meters in
+            guard tracker.isRunning, meters > 0 else { return }
+            workout.setDistance(meters: meters, source: .iPhone)
         }
         .sheet(item: $workout.summary) { WorkoutSummarySheet(session: $0) }
         // Picks up new Health workouts and retries ones that couldn't be saved earlier.

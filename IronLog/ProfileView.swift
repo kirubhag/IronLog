@@ -269,6 +269,11 @@ struct ProfileView: View {
                 if theme.healthKit {
                     Divider().overlay(theme.border)
                     syncProgress
+                    Divider().overlay(theme.border)
+                    settingRow("Health Access", "Distance, heart rate and calories need access") {
+                        Button("Review") { reviewHealthAccess() }
+                            .font(.system(size: 12, weight: .semibold))
+                    }
                 }
             }
             .card()
@@ -276,6 +281,20 @@ struct ProfileView: View {
         .task(id: scenePhase) {
             guard scenePhase == .active, theme.healthKit else { return }
             bodyWeight = await HealthKitManager.latestBodyWeight()
+        }
+    }
+
+    /// Shows the permission sheet for anything not yet asked about. iOS never re-asks about types
+    /// already answered, so otherwise this opens the Health app where they can be changed.
+    private func reviewHealthAccess() {
+        Task {
+            if await HealthKitManager.hasUnansweredAccess() {
+                _ = await HealthKitManager.requestAccess()
+                await HealthKitManager.sync(context)
+            } else {
+                toast.show("Turn on all categories in Health › Sharing › Apps › IronLog")
+                if let url = URL(string: "x-apple-health://") { await UIApplication.shared.open(url) }
+            }
         }
     }
 

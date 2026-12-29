@@ -1,3 +1,4 @@
+import HealthKit
 import SwiftData
 import SwiftUI
 
@@ -83,6 +84,8 @@ struct ActivityTimerView: View {
     @EnvironmentObject private var theme: ThemeManager
     @EnvironmentObject private var store: WorkoutStore
     @EnvironmentObject private var toast: ToastCenter
+    @EnvironmentObject private var tracker: PhoneTracker
+    @AppStorage("phoneTracking") private var phoneTracking = true
     @Environment(\.modelContext) private var context
     @Binding var tab: AppTab
 
@@ -156,7 +159,8 @@ struct ActivityTimerView: View {
                         .padding(.vertical, 8)
                         .background(kind.category.color.opacity(0.14), in: Capsule())
 
-                    if kind.tracksDistance { distanceField }
+                    if PhoneTracker.mode(for: kind) != nil { trackingCard(workout) }
+                    if kind.tracksDistance && !tracker.isRunning { distanceField }
 
                     Button("Finish") { finish() }.buttonStyle(PrimaryButtonStyle())
                     Button("Discard") { confirmingDiscard = true }
@@ -170,6 +174,51 @@ struct ActivityTimerView: View {
             .padding(16)
         }
         .scrollDismissesKeyboard(.interactively)
+    }
+
+    private func trackingCard(_ workout: ActiveWorkout) -> some View {
+        let kind = workout.workoutKind
+        let meters = workout.distanceMeters ?? 0
+        let method = PhoneTracker.mode(for: kind) == .gps ? "GPS" : "motion sensor"
+        return VStack(alignment: .leading, spacing: 10) {
+            Toggle(isOn: $phoneTracking) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Track with iPhone").font(.system(size: 15, weight: .semibold)).foregroundStyle(theme.text)
+                    Text("Uses the \(method). Keep the phone with you.")
+                        .font(.system(size: 12)).foregroundStyle(theme.secondary)
+                }
+            }
+            .tint(theme.accent2)
+            if phoneTracking {
+                if let problem = tracker.problem {
+                    Label(problem, systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color.warning)
+                } else {
+                    TimelineView(.periodic(from: workout.startedAt, by: 1)) { timeline in
+                        let seconds = timeline.date.timeIntervalSince(workout.startedAt)
+                        let distance = theme.unit.distance(fromMeters: meters)
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(distance.formatted(.number.precision(.fractionLength(2))) + " " + theme.unit.distanceLabel)
+                                    .font(.system(size: 22, weight: .heavy))
+                                    .foregroundStyle(theme.text)
+                                Text("From iPhone").font(.system(size: 11)).foregroundStyle(theme.secondary)
+                            }
+                            Spacer()
+                            if distance > 0.05 {
+                                let pace = Int(seconds / distance)
+                                Text(String(format: "%d:%02d /%@", pace / 60, pace % 60, theme.unit.distanceLabel))
+                                    .font(.system(size: 17, weight: .bold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(theme.text)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var distanceField: some View {
@@ -287,6 +336,7 @@ struct WorkoutSummarySheet: View {
                         }
                     }
                     LazyVGrid(columns: columns, spacing: 10) { stats(kind) }
+                    if let zones = session.heartZoneSeconds { zonesCard(zones) }
                     if kind.tracksDistance && !session.hasDistance { noDataCard }
                     if theme.healthKit { syncFooter }
                 }
@@ -325,7 +375,11 @@ struct WorkoutSummarySheet: View {
         if kind.tracksDistance {
             statCard("mappin.circle.fill", "Distance", session.distanceText(theme.unit) ?? "—",
                      note: session.hasDistance ? session.dataSource?.label : nil, color: .green)
-            statCard("speedometer", "Avg Pace", session.paceText(theme.unit) ?? "—", color: .purple)
+            if kind.category == .cardio && kind.distanceType == HKQuantityType(.distanceCycling) {
+                statCard("speedometer", "Avg Speed", session.speedText(theme.unit) ?? "—", color: .purple)
+            } else {
+                statCard("speedometer", "Avg Pace", session.paceText(theme.unit) ?? "—", color: .purple)
+            }
         } else if kind.isStrength {
             statCard("scalemass.fill", "Volume", theme.unit.volumeLabel(session.totalVolume), color: .orange)
             statCard("number", "Sets", "\(session.totalSets)", color: .purple)
@@ -338,6 +392,67 @@ struct WorkoutSummarySheet: View {
         if let maximum = session.maxHeartRate {
             statCard("heart.text.square.fill", "Max Heart Rate", "\(Int(maximum.rounded())) bpm", color: .red)
         }
+        if let steps = session.steps, steps > 0 {
+            statCard("shoeprints.fill", "Steps", Int(steps.rounded()).formatted(), color: .teal)
+            if session.durationSeconds >= 60 {
+                statCard("metronome.fill", "Cadence", "\(Int((steps / (Double(session.durationSeconds) / 60)).rounded())) spm", color: .teal)
+            }
+        }
+        if let elevation = session.elevationGainMeters, elevation > 0 {
+            statCard("mountain.2.fill", "Elevation Gain", "\(Int(elevation.rounded())) m", color: .brown)
+        }
+        if let flights = session.flightsClimbed, flights > 0 {
+            statCard("figure.stairs", "Flights Climbed", "\(Int(flights.rounded()))", color: .brown)
+        }
+        if let strokes = session.swimStrokes, strokes > 0 {
+            statCard("figure.pool.swim", "Strokes", Int(strokes.rounded()).formatted(), color: .cyan)
+        }
+        if let stride = session.strideLengthMeters, stride > 0 {
+            statCard("ruler.fill", "Stride Length", stride.formatted(.number.precision(.fractionLength(2))) + " m", color: .teal)
+        }
+        if let contact = session.groundContactMs, contact > 0 {
+            statCard("timer", "Ground Contact", "\(Int(contact.rounded())) ms", color: .teal)
+        }
+        if let bounce = session.verticalOscillationCm, bounce > 0 {
+            statCard("arrow.up.and.down", "Vertical Oscillation",
+                     bounce.formatted(.number.precision(.fractionLength(1))) + " cm", color: .teal)
+        }
+        if let laps = session.swimLaps, laps > 0 {
+            statCard("arrow.left.arrow.right", "Laps", "\(laps)", color: .cyan)
+        }
+        if let power = session.avgPowerWatts, power > 0 {
+            statCard("bolt.fill", "Avg Power", "\(Int(power.rounded())) W", color: .yellow)
+        }
+    }
+
+    private func zonesCard(_ zones: [Int]) -> some View {
+        let total = max(1, zones.reduce(0, +))
+        let colors: [Color] = [.blue, .green, .yellow, .orange, .red]
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("Heart Rate Zones")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(theme.secondary)
+            ForEach(0..<5, id: \.self) { index in
+                HStack(spacing: 10) {
+                    Text("Zone \(index + 1)")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(theme.text)
+                        .frame(width: 50, alignment: .leading)
+                    GeometryReader { proxy in
+                        Capsule().fill(colors[index])
+                            .frame(width: max(4, proxy.size.width * Double(zones[index]) / Double(total)))
+                    }
+                    .frame(height: 8)
+                    Text(clockText(zones[index]))
+                        .font(.system(size: 12))
+                        .monospacedDigit()
+                        .foregroundStyle(theme.secondary)
+                        .frame(width: 52, alignment: .trailing)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .card()
     }
 
     private var calorieNote: String? {

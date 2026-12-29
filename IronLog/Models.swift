@@ -119,6 +119,17 @@ final class WorkoutSession {
     var caloriesEstimated: Bool = false
     var avgHeartRate: Double?
     var maxHeartRate: Double?
+    var steps: Double?
+    var flightsClimbed: Double?
+    var elevationGainMeters: Double?
+    var swimStrokes: Double?
+    var avgPowerWatts: Double?
+    var strideLengthMeters: Double?
+    var groundContactMs: Double?
+    var verticalOscillationCm: Double?
+    var swimLaps: Int?
+    /// Seconds spent in heart-rate zones 1 to 5.
+    var heartZoneSeconds: [Int]?
     var dataSourceRaw: String?
     /// Created by the Health import rather than logged in IronLog. Only these follow deletions in Health.
     var importedFromHealth: Bool = false

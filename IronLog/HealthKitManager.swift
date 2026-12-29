@@ -31,6 +31,16 @@ enum HealthKitManager {
     private static let distanceType = HKQuantityType(.distanceWalkingRunning)
     private static let exerciseType = HKQuantityType(.appleExerciseTime)
     private static let heartRateType = HKQuantityType(.heartRate)
+    private static let flightsType = HKQuantityType(.flightsClimbed)
+    private static let strokeType = HKQuantityType(.swimmingStrokeCount)
+    private static let runningPowerType = HKQuantityType(.runningPower)
+    private static let cyclingPowerType = HKQuantityType(.cyclingPower)
+    private static let strideType = HKQuantityType(.runningStrideLength)
+    private static let contactType = HKQuantityType(.runningGroundContactTime)
+    private static let oscillationType = HKQuantityType(.runningVerticalOscillation)
+    private static var extraTypes: [HKQuantityType] {
+        [stepType, flightsType, strokeType, runningPowerType, cyclingPowerType, strideType, contactType, oscillationType]
+    }
     private static let distanceTypes = [distanceType, HKQuantityType(.distanceCycling), HKQuantityType(.distanceSwimming)]
 
     /// What Health measured for a workout, as opposed to IronLog's own estimate.
@@ -39,6 +49,13 @@ enum HealthKitManager {
         var calories = 0.0
         var avgHeartRate: Double?
         var maxHeartRate: Double?
+        var steps: Double?
+        var flights: Double?
+        var strokes: Double?
+        var avgPower: Double?
+        var strideLength: Double?
+        var groundContact: Double?
+        var verticalOscillation: Double?
     }
 
     static var isAvailable: Bool { HKHealthStore.isHealthDataAvailable() }
@@ -102,13 +119,24 @@ enum HealthKitManager {
 
     /// Asks for permission. Returns whether IronLog may save workouts;
     /// calories, body weight and importing are optional extras.
+    private static var shareTypes: Set<HKSampleType> { Set([workoutType, energyType] + distanceTypes) }
+    private static var readTypes: Set<HKObjectType> {
+        Set([workoutType, energyType, bodyMassType, stepType, exerciseType, heartRateType,
+             HKObjectType.activitySummaryType(), HKCharacteristicType(.dateOfBirth)] + distanceTypes + extraTypes)
+    }
+
+    /// `true` when Health still has types IronLog hasn't asked about, for example after an update.
+    /// Types the user already answered are never shown again; those are changed in the Health app.
+    static func hasUnansweredAccess() async -> Bool {
+        guard HKHealthStore.isHealthDataAvailable() else { return false }
+        let status = try? await store.statusForAuthorizationRequest(toShare: shareTypes, read: readTypes)
+        return status == .shouldRequest
+    }
+
     static func requestAccess() async -> Bool {
         guard HKHealthStore.isHealthDataAvailable() else { return false }
         do {
-            try await store.requestAuthorization(toShare: Set<HKSampleType>([workoutType, energyType] + distanceTypes),
-                                                 read: Set<HKObjectType>([workoutType, energyType, bodyMassType,
-                                                        stepType, exerciseType, heartRateType,
-                                                        HKObjectType.activitySummaryType()] + distanceTypes))
+            try await store.requestAuthorization(toShare: shareTypes, read: readTypes)
             return store.authorizationStatus(for: workoutType) == .sharingAuthorized
         } catch {
             return false
@@ -206,6 +234,13 @@ enum HealthKitManager {
             predicate: #Predicate { $0.date >= since && !$0.importedFromHealth && !$0.needsHealthSync }
         )
         for session in (try? context.fetch(descriptor)) ?? [] { await refresh(session, context: context) }
+
+        // Runs and rides still missing distance, for example from before distance access was granted.
+        let month = Date.now.addingTimeInterval(-30 * 86_400)
+        let older = FetchDescriptor<WorkoutSession>(predicate: #Predicate { $0.date >= month && $0.distanceMeters == nil })
+        for session in (try? context.fetch(older)) ?? [] where session.kind.tracksDistance {
+            await refresh(session, context: context)
+        }
     }
 
     /// Removes imported workouts that have since been deleted in Health. Uses HealthKit's
@@ -334,6 +369,21 @@ enum HealthKitManager {
         let perMinute = HKUnit.count().unitDivided(by: .minute())
         session.avgHeartRate = heartRate?.averageQuantity()?.doubleValue(for: perMinute)
         session.maxHeartRate = heartRate?.maximumQuantity()?.doubleValue(for: perMinute)
+        session.steps = workout.statistics(for: stepType)?.sumQuantity()?.doubleValue(for: .count())
+        session.flightsClimbed = workout.statistics(for: flightsType)?.sumQuantity()?.doubleValue(for: .count())
+        session.swimStrokes = workout.statistics(for: strokeType)?.sumQuantity()?.doubleValue(for: .count())
+        let power = session.kind.category == .cardio && session.kind.distanceType == HKQuantityType(.distanceCycling)
+            ? cyclingPowerType : runningPowerType
+        session.avgPowerWatts = workout.statistics(for: power)?.averageQuantity()?.doubleValue(for: .watt())
+        session.strideLengthMeters = workout.statistics(for: strideType)?.averageQuantity()?.doubleValue(for: .meter())
+        session.groundContactMs = workout.statistics(for: contactType)?.averageQuantity()?.doubleValue(for: .secondUnit(with: .milli))
+        session.verticalOscillationCm = workout.statistics(for: oscillationType)?.averageQuantity()?
+            .doubleValue(for: .meterUnit(with: .centi))
+        let laps = workout.workoutEvents?.filter { $0.type == .lap }.count ?? 0
+        if laps > 0 { session.swimLaps = laps }
+        if let climb = workout.metadata?[HKMetadataKeyElevationAscended] as? HKQuantity {
+            session.elevationGainMeters = climb.doubleValue(for: .meter())
+        }
         session.dataSource = source(of: workout)
     }
 
@@ -362,7 +412,45 @@ enum HealthKitManager {
         let perMinute = HKUnit.count().unitDivided(by: .minute())
         result.avgHeartRate = heartRate?.averageQuantity()?.doubleValue(for: perMinute)
         result.maxHeartRate = heartRate?.maximumQuantity()?.doubleValue(for: perMinute)
+        result.steps = await statistics(stepType, .cumulativeSum)?.sumQuantity()?.doubleValue(for: .count())
+        result.flights = await statistics(flightsType, .cumulativeSum)?.sumQuantity()?.doubleValue(for: .count())
+        result.strokes = await statistics(strokeType, .cumulativeSum)?.sumQuantity()?.doubleValue(for: .count())
+        let powerType = kind.distanceType == HKQuantityType(.distanceCycling) ? cyclingPowerType : runningPowerType
+        result.strideLength = await statistics(strideType, .discreteAverage)?.averageQuantity()?.doubleValue(for: .meter())
+        result.groundContact = await statistics(contactType, .discreteAverage)?.averageQuantity()?
+            .doubleValue(for: .secondUnit(with: .milli))
+        result.verticalOscillation = await statistics(oscillationType, .discreteAverage)?.averageQuantity()?
+            .doubleValue(for: .meterUnit(with: .centi))
+        result.avgPower = await statistics(powerType, .discreteAverage)?.averageQuantity()?.doubleValue(for: .watt())
         return result
+    }
+
+    /// Seconds in each of the five heart-rate zones (50-60%, 60-70%, 70-80%, 80-90%, 90%+ of max).
+    /// Max is 220 minus age when Health has a birth date, otherwise the highest rate seen in the workout.
+    static func heartZones(start: Date, end: Date, observedMax: Double?) async -> [Int]? {
+        let query = HKSampleQueryDescriptor(
+            predicates: [.quantitySample(type: heartRateType, predicate: HKQuery.predicateForSamples(withStart: start, end: end))],
+            sortDescriptors: [SortDescriptor(\.startDate)], limit: HKObjectQueryNoLimit
+        )
+        guard let samples = try? await query.result(for: store), samples.count > 1 else { return nil }
+        let perMinute = HKUnit.count().unitDivided(by: .minute())
+
+        var maxRate = observedMax ?? 0
+        if let birth = try? store.dateOfBirthComponents(), let year = birth.year {
+            maxRate = Double(220 - (DateKey.calendar.component(.year, from: .now) - year))
+        }
+        guard maxRate > 0 else { return nil }
+
+        var zones = [Double](repeating: 0, count: 5)
+        for (index, sample) in samples.enumerated() {
+            let next = index + 1 < samples.count ? samples[index + 1].startDate : end
+            // Gaps over 30 seconds usually mean the sensor dropped out, so they aren't counted.
+            let seconds = min(max(next.timeIntervalSince(sample.startDate), 0), 30)
+            let share = sample.quantity.doubleValue(for: perMinute) / maxRate
+            guard share >= 0.5 else { continue }
+            zones[min(4, Int((share - 0.5) / 0.1))] += seconds
+        }
+        return zones.reduce(0, +) > 0 ? zones.map { Int($0.rounded()) } : nil
     }
 
     /// Fills in a workout's distance, calories and heart rate from Health.
@@ -375,6 +463,17 @@ enum HealthKitManager {
                                                 sortDescriptors: [], limit: 1)
             guard let workout = try? await query.result(for: store).first else { return false }
             apply(workout, to: session)
+            session.heartZoneSeconds = await heartZones(start: workout.startDate, end: workout.endDate,
+                                                        observedMax: session.maxHeartRate)
+            if !session.hasDistance {
+                // Some workouts keep their distance as separate samples instead of on the workout.
+                let end = workout.endDate
+                let found = await measured(kind: session.kind, start: workout.startDate, end: end)
+                if found.distanceMeters > 0 {
+                    session.distanceMeters = found.distanceMeters
+                    session.dataSource = source(of: workout)
+                }
+            }
             try? context.save()
             return true
         }
@@ -397,6 +496,19 @@ enum HealthKitManager {
             session.maxHeartRate = measured.maxHeartRate
             changed = true
         }
+        // Window readings only; Health may include the phone's own counting during the workout.
+        if let steps = measured.steps, steps > 0 { session.steps = steps; changed = true }
+        if let flights = measured.flights, flights > 0 { session.flightsClimbed = flights; changed = true }
+        if let strokes = measured.strokes, strokes > 0 { session.swimStrokes = strokes; changed = true }
+        if let power = measured.avgPower, power > 0 { session.avgPowerWatts = power; changed = true }
+        if measured.avgHeartRate != nil,
+           let zones = await heartZones(start: session.date, end: end, observedMax: measured.maxHeartRate) {
+            session.heartZoneSeconds = zones
+            changed = true
+        }
+        if let stride = measured.strideLength, stride > 0 { session.strideLengthMeters = stride; changed = true }
+        if let contact = measured.groundContact, contact > 0 { session.groundContactMs = contact; changed = true }
+        if let bounce = measured.verticalOscillation, bounce > 0 { session.verticalOscillationCm = bounce; changed = true }
         if changed { try? context.save() }
         return changed
     }
@@ -405,7 +517,7 @@ enum HealthKitManager {
     /// Watch syncs. Only runs while the stream is being consumed, so it never reads in the background.
     static func changes() -> AsyncStream<Void> {
         AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
-            let types: [HKSampleType] = [workoutType, energyType, heartRateType] + distanceTypes
+            let types: [HKSampleType] = [workoutType, energyType, heartRateType] + distanceTypes + extraTypes
             let queries = types.map { type in
                 HKObserverQuery(sampleType: type, predicate: nil) { _, completion, error in
                     if error == nil { continuation.yield() }
