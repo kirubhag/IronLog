@@ -5,28 +5,36 @@
 //  Created by Kirubhakaran Ganesan on 28/12/26.
 //
 
-import SwiftUI
 import SwiftData
+import SwiftUI
 
 @main
 struct IronLogApp: App {
-    var sharedModelContainer: ModelContainer = {
-        let schema = Schema([
-            Item.self,
-        ])
-        let modelConfiguration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
-
-        do {
-            return try ModelContainer(for: schema, configurations: [modelConfiguration])
-        } catch {
-            fatalError("Could not create ModelContainer: \(error)")
-        }
-    }()
+    @StateObject private var theme = ThemeManager()
+    @StateObject private var auth = AuthManager()
+    @StateObject private var workout = WorkoutStore()
+    @StateObject private var toast = ToastCenter()
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            RootView()
+                .environmentObject(theme)
+                .environmentObject(auth)
+                .environmentObject(workout)
+                .environmentObject(toast)
+                .preferredColorScheme(theme.colorScheme)
+                .tint(theme.accent)
         }
-        .modelContainer(sharedModelContainer)
+        .modelContainer(for: [Exercise.self, WorkoutTemplate.self, WorkoutSession.self, AttendanceEntry.self]) { result in
+            switch result {
+            case .success(let container):
+                do {
+                    try SeedData.seedIfNeeded(container.mainContext)
+                } catch {
+                    fatalError("Could not initialize IronLog data: \(error)")
+                }
+            case .failure(let error): fatalError("Could not open the IronLog database: \(error)")
+            }
+        }
     }
 }
