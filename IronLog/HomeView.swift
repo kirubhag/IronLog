@@ -247,7 +247,8 @@ struct HomeView: View {
         let entry = attendance.first { $0.dateKey == todayKey }
         let summary: String
         if let session {
-            summary = "\(session.title) completed (\(max(1, session.durationSeconds / 60))m)"
+            let extra = [session.distanceText(theme.unit)].compactMap { $0 }
+            summary = "\(session.title) completed (" + ([ "\(max(1, session.durationSeconds / 60))m" ] + extra).joined(separator: ", ") + ")"
         } else if let entry {
             summary = entry.status == .workout && !entry.note.isEmpty ? entry.note : entry.status.label
         } else {

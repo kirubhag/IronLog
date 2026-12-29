@@ -40,6 +40,8 @@ struct MainTabView: View {
             Group {
                 if workout.active == nil {
                     TemplatesView(tab: $tab)
+                } else if workout.active?.workoutKind.isStrength == false {
+                    ActivityTimerView(tab: $tab)
                 } else {
                     ActiveWorkoutView(tab: $tab)
                 }
@@ -56,6 +58,7 @@ struct MainTabView: View {
                 .tabItem { Label("Profile", systemImage: "person.fill") }
                 .tag(AppTab.profile)
         }
+        .sheet(item: $workout.summary) { WorkoutSummarySheet(session: $0) }
         // Picks up new Health workouts and retries ones that couldn't be saved earlier.
         .task(id: scenePhase) {
             guard scenePhase == .active, theme.healthKit else { return }

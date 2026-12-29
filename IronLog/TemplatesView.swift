@@ -15,6 +15,7 @@ struct TemplatesView: View {
     }
 
     @State private var creating = false
+    @State private var pickingActivity = false
     @State private var pendingDelete: WorkoutTemplate?
 
     var body: some View {
@@ -28,6 +29,23 @@ struct TemplatesView: View {
             }
             ScrollView {
                 LazyVStack(spacing: 10) {
+                    Button { pickingActivity = true } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "figure.run")
+                                .font(.system(size: 20, weight: .semibold))
+                                .foregroundStyle(theme.accent2)
+                                .frame(width: 44, height: 44)
+                                .background(theme.accent2.opacity(0.15), in: RoundedRectangle(cornerRadius: 12))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Start Activity").font(.system(size: 16, weight: .bold)).foregroundStyle(theme.text)
+                                Text("Running, cycling, yoga and more").font(.system(size: 12)).foregroundStyle(theme.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right").foregroundStyle(theme.secondary)
+                        }
+                        .card()
+                    }
+                    .buttonStyle(.plain)
                     ForEach(templates) { template in card(for: template) }
                     createCard
                 }
@@ -37,6 +55,9 @@ struct TemplatesView: View {
         }
         .background(theme.bg.ignoresSafeArea())
         .sheet(isPresented: $creating) { CreateWorkoutSheet() }
+        .sheet(isPresented: $pickingActivity) {
+            ActivityPickerSheet { workout.startActivity($0) }
+        }
         .alert("Delete routine?", isPresented: Binding(
             get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }
         ), presenting: pendingDelete) { template in

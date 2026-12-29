@@ -23,7 +23,11 @@ struct ActiveWorkout: Codable {
     var title: String
     var startedAt = Date()
     var exercises: [ActiveExercise] = []
+    /// Optional so a workout saved by an older version still decodes.
+    var kind: WorkoutKind?
+    var distanceMeters: Double?
 
+    var workoutKind: WorkoutKind { kind ?? .strength }
     var totalSets: Int { exercises.reduce(0) { $0 + $1.sets.count } }
     var doneSets: Int { exercises.reduce(0) { $0 + $1.sets.filter(\.done).count } }
 }
@@ -35,6 +39,8 @@ final class WorkoutStore: ObservableObject {
 
     @Published var active: ActiveWorkout? { didSet { persist() } }
     @Published private(set) var restEndsAt: Date?
+    /// The just-finished activity, shown as a summary sheet.
+    @Published var summary: WorkoutSession?
 
     init() {
         if let data = UserDefaults.standard.data(forKey: Self.storageKey) {
@@ -66,6 +72,16 @@ final class WorkoutStore: ObservableObject {
         active = ActiveWorkout(title: "Quick Workout")
     }
 
+    /// Strength kinds log sets; every other kind is a timer with optional distance.
+    func startActivity(_ kind: WorkoutKind) {
+        restEndsAt = nil
+        active = ActiveWorkout(title: kind.name, kind: kind)
+    }
+
+    func setDistance(meters: Double?) {
+        active?.distanceMeters = meters
+    }
+
     func add(_ exercise: Exercise, context: ModelContext) {
         active?.exercises.append(Self.makeExercise(
             name: exercise.name, muscle: exercise.muscleGroup, equipment: exercise.equipment,
@@ -82,20 +98,25 @@ final class WorkoutStore: ObservableObject {
     /// Saves completed sets, updates PRs and marks the day in the attendance log.
     func finish(context: ModelContext, syncToHealth: Bool) throws -> WorkoutSession? {
         guard let workout = active else { return nil }
-        let logs = workout.exercises.compactMap { exercise -> LoggedExercise? in
+        let kind = workout.workoutKind
+        let logs = kind.isStrength ? workout.exercises.compactMap { exercise -> LoggedExercise? in
             let sets = exercise.sets.filter { $0.done && $0.reps > 0 }
                 .map { LoggedSet(weight: $0.weight, reps: $0.reps) }
             guard !sets.isEmpty else { return nil }
             return LoggedExercise(name: exercise.name, muscleGroup: exercise.muscleGroup, sets: sets)
-        }
-        guard !logs.isEmpty else { return nil }
+        } : []
+        guard !logs.isEmpty || !kind.isStrength else { return nil }
 
         let hasPR = try Self.recordPRs(logs, context: context)
         let session = WorkoutSession(
             title: workout.title, date: workout.startedAt,
             durationSeconds: Int(Date.now.timeIntervalSince(workout.startedAt)),
-            exercises: logs, hasPR: hasPR
+            exercises: logs, hasPR: hasPR, kind: kind
         )
+        if let meters = workout.distanceMeters, meters > 0, kind.tracksDistance {
+            session.distanceMeters = meters
+            session.dataSource = .manual
+        }
         session.needsHealthSync = syncToHealth
         context.insert(session)
 

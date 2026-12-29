@@ -113,9 +113,20 @@ final class WorkoutSession {
     /// Set only on workouts imported from Apple Health, which have no logged sets.
     var healthKitID: UUID?
     var activeCalories: Double?
+    /// Defaults make existing workouts migrate as strength training.
+    var kindRaw: String = WorkoutKind.strength.rawValue
+    var distanceMeters: Double?
+    var caloriesEstimated: Bool = false
+    var avgHeartRate: Double?
+    var maxHeartRate: Double?
+    var dataSourceRaw: String?
+    /// Created by the Health import rather than logged in IronLog. Only these follow deletions in Health.
+    var importedFromHealth: Bool = false
     private var exercisesData: Data
 
-    init(title: String, date: Date, durationSeconds: Int, exercises: [LoggedExercise], hasPR: Bool = false) {
+    init(title: String, date: Date, durationSeconds: Int, exercises: [LoggedExercise], hasPR: Bool = false,
+         kind: WorkoutKind = .strength) {
+        self.kindRaw = kind.rawValue
         self.id = UUID()
         self.title = title
         self.date = date
@@ -139,6 +150,71 @@ final class WorkoutSession {
     var durationText: String { "\(max(1, durationSeconds / 60)) min" }
 
     var caloriesText: String? { activeCalories.map { "\(Int($0.rounded())) kcal" } }
+
+    var kind: WorkoutKind {
+        get { WorkoutKind(rawValue: kindRaw) ?? .other }
+        set { kindRaw = newValue.rawValue }
+    }
+
+    var dataSource: WorkoutDataSource? {
+        get { dataSourceRaw.flatMap(WorkoutDataSource.init) }
+        set { dataSourceRaw = newValue?.rawValue }
+    }
+
+    var hasDistance: Bool { (distanceMeters ?? 0) > 0 }
+
+    func distanceText(_ unit: WeightUnit) -> String? {
+        guard let meters = distanceMeters, meters > 0 else { return nil }
+        let value = unit.distance(fromMeters: meters)
+        return "\(value.formatted(.number.precision(.fractionLength(0...2)))) \(unit.distanceLabel)"
+    }
+
+    /// Minutes and seconds per kilometre or mile.
+    func paceText(_ unit: WeightUnit) -> String? {
+        guard let meters = distanceMeters, meters > 0, durationSeconds > 0 else { return nil }
+        let seconds = Int((Double(durationSeconds) / unit.distance(fromMeters: meters)).rounded())
+        return String(format: "%d:%02d /%@", seconds / 60, seconds % 60, unit.distanceLabel)
+    }
+
+    func speedText(_ unit: WeightUnit) -> String? {
+        guard let meters = distanceMeters, meters > 0, durationSeconds > 0 else { return nil }
+        let speed = unit.distance(fromMeters: meters) / (Double(durationSeconds) / 3600)
+        return "\(speed.formatted(.number.precision(.fractionLength(1)))) \(unit.distanceLabel)/h"
+    }
+
+    var heartRateText: String? { avgHeartRate.map { "\(Int($0.rounded())) bpm" } }
+
+    /// Average speed in km/h, used to choose a calorie estimate.
+    var speedKmh: Double? {
+        guard let meters = distanceMeters, meters > 0, durationSeconds > 0 else { return nil }
+        return meters / 1000 / (Double(durationSeconds) / 3600)
+    }
+}
+
+enum WorkoutDataSource: String {
+    case appleWatch, iPhone, health, manual
+
+    var label: String {
+        switch self {
+        case .appleWatch: "From Apple Watch"
+        case .iPhone: "From iPhone"
+        case .health: "From Apple Health"
+        case .manual: "Manual"
+        }
+    }
+}
+
+extension WeightUnit {
+    /// Distances follow the weight setting: kilometres with kg, miles with lbs.
+    var distanceLabel: String { self == .kg ? "km" : "mi" }
+
+    func distance(fromMeters meters: Double) -> Double {
+        self == .kg ? meters / 1000 : meters / 1609.344
+    }
+
+    func meters(from distance: Double) -> Double {
+        self == .kg ? distance * 1000 : distance * 1609.344
+    }
 }
 
 enum AttendanceStatus: String, CaseIterable, Identifiable {

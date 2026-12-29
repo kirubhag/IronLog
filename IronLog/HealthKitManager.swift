@@ -30,6 +30,16 @@ enum HealthKitManager {
     private static let stepType = HKQuantityType(.stepCount)
     private static let distanceType = HKQuantityType(.distanceWalkingRunning)
     private static let exerciseType = HKQuantityType(.appleExerciseTime)
+    private static let heartRateType = HKQuantityType(.heartRate)
+    private static let distanceTypes = [distanceType, HKQuantityType(.distanceCycling), HKQuantityType(.distanceSwimming)]
+
+    /// What Health measured for a workout, as opposed to IronLog's own estimate.
+    struct Measured {
+        var distanceMeters = 0.0
+        var calories = 0.0
+        var avgHeartRate: Double?
+        var maxHeartRate: Double?
+    }
 
     static var isAvailable: Bool { HKHealthStore.isHealthDataAvailable() }
 
@@ -95,10 +105,10 @@ enum HealthKitManager {
     static func requestAccess() async -> Bool {
         guard HKHealthStore.isHealthDataAvailable() else { return false }
         do {
-            try await store.requestAuthorization(toShare: [workoutType, energyType],
-                                                 read: [workoutType, energyType, bodyMassType, stepType,
-                                                        distanceType, exerciseType,
-                                                        HKObjectType.activitySummaryType()])
+            try await store.requestAuthorization(toShare: Set<HKSampleType>([workoutType, energyType] + distanceTypes),
+                                                 read: Set<HKObjectType>([workoutType, energyType, bodyMassType,
+                                                        stepType, exerciseType, heartRateType,
+                                                        HKObjectType.activitySummaryType()] + distanceTypes))
             return store.authorizationStatus(for: workoutType) == .sharingAuthorized
         } catch {
             return false
@@ -117,8 +127,8 @@ enum HealthKitManager {
     }
 
     /// Strength training is about 5 MET; subtracting 1 leaves out resting energy.
-    static func estimatedActiveCalories(bodyWeight: Double, durationSeconds: Int) -> Double {
-        (5.0 - 1.0) * bodyWeight * Double(durationSeconds) / 3600
+    static func estimatedActiveCalories(bodyWeight: Double, durationSeconds: Int, met: Double = 5) -> Double {
+        (met - 1) * bodyWeight * Double(durationSeconds) / 3600
     }
 
     /// Two-way sync: saves workouts waiting for Health, then imports Health's workouts.
@@ -133,11 +143,13 @@ enum HealthKitManager {
         status.update(0, "Preparing…")
         // Only prompts for types the user hasn't been asked about yet.
         _ = await requestAccess()
+        markLegacyImports(context)
 
         let exported = await exportPending(context, status: status)
         do {
             let removed = try await removeDeletedWorkouts(context)
             let (added, fromOtherApps) = try await importWorkouts(context, status: status)
+            await refreshRecent(context)
             var changes: [String] = []
             if added > 0 { changes.append("Imported \(added)") }
             if removed > 0 { changes.append("Removed \(removed)") }
@@ -167,7 +179,7 @@ enum HealthKitManager {
             status.update(0.5 * Double(index) / Double(pending.count),
                           "Saving workout \(index + 1) of \(pending.count)…")
             do {
-                try await save(session, bodyWeight: bodyWeight)
+                try await save(session, bodyWeight: bodyWeight, context: context)
                 session.needsHealthSync = false
                 try context.save()
             } catch {
@@ -175,6 +187,25 @@ enum HealthKitManager {
             }
         }
         return succeeded
+    }
+
+    /// Workouts imported before IronLog recorded where a workout came from.
+    private static func markLegacyImports(_ context: ModelContext) {
+        let descriptor = FetchDescriptor<WorkoutSession>(
+            predicate: #Predicate { $0.healthKitID != nil && $0.dataSourceRaw == nil && !$0.importedFromHealth }
+        )
+        guard let legacy = try? context.fetch(descriptor), !legacy.isEmpty else { return }
+        legacy.forEach { $0.importedFromHealth = true }
+        try? context.save()
+    }
+
+    /// Fills in measured data for workouts logged in IronLog in the last day.
+    private static func refreshRecent(_ context: ModelContext) async {
+        let since = Date.now.addingTimeInterval(-86_400)
+        let descriptor = FetchDescriptor<WorkoutSession>(
+            predicate: #Predicate { $0.date >= since && !$0.importedFromHealth && !$0.needsHealthSync }
+        )
+        for session in (try? context.fetch(descriptor)) ?? [] { await refresh(session, context: context) }
     }
 
     /// Removes imported workouts that have since been deleted in Health. Uses HealthKit's
@@ -188,8 +219,10 @@ enum HealthKitManager {
         let deleted = Set(changes.deletedObjects.map(\.uuid))
 
         let sessions = try context.fetch(FetchDescriptor<WorkoutSession>())
-        // Workouts with sets the user logged are kept.
-        let removed = sessions.filter { $0.totalSets == 0 && $0.healthKitID.map(deleted.contains) == true }
+        // Workouts with sets the user logged are kept, and so are ones recorded in IronLog.
+        let removed = sessions.filter {
+            $0.importedFromHealth && $0.totalSets == 0 && $0.healthKitID.map(deleted.contains) == true
+        }
         if !removed.isEmpty {
             let removedIDs = Set(removed.map(\.id))
             let remaining = sessions.filter { !removedIDs.contains($0.id) }
@@ -224,24 +257,35 @@ enum HealthKitManager {
         let sessions = try context.fetch(FetchDescriptor<WorkoutSession>())
         let imported = Set(sessions.compactMap(\.healthKitID))
         let local = Set(sessions.map(\.id.uuidString))
+
+        // Imports made before workout kinds existed are all marked strength; correct them.
+        let byID = Dictionary(workouts.map { ($0.uuid, $0) }, uniquingKeysWith: { first, _ in first })
+        for session in sessions where session.importedFromHealth && session.dataSourceRaw == nil {
+            guard let id = session.healthKitID, let workout = byID[id] else { continue }
+            session.kind = kind(of: workout)
+            apply(workout, to: session)
+        }
         let new = workouts.filter { workout in
             // Skips workouts IronLog itself saved to Health.
             let syncID = workout.metadata?[HKMetadataKeySyncIdentifier] as? String
             return !imported.contains(workout.uuid) && !local.contains(syncID ?? "")
         }
         let fromOtherApps = workouts.filter { $0.sourceRevision.source != HKSource.default() }.count
-        guard !new.isEmpty else { return (0, fromOtherApps) }
+        guard !new.isEmpty else {
+            try context.save()
+            return (0, fromOtherApps)
+        }
 
         let entries = try context.fetch(FetchDescriptor<AttendanceEntry>())
         var days = Dictionary(entries.map { ($0.dateKey, $0) }, uniquingKeysWith: { first, _ in first })
         for (index, workout) in new.enumerated() {
-            let title = workout.metadata?[HKMetadataKeyWorkoutBrandName] as? String
-                ?? name(of: workout.workoutActivityType)
+            let workoutKind = kind(of: workout)
+            let title = workout.metadata?[HKMetadataKeyWorkoutBrandName] as? String ?? workoutKind.name
             let session = WorkoutSession(title: title, date: workout.startDate,
-                                         durationSeconds: Int(workout.duration), exercises: [])
+                                         durationSeconds: Int(workout.duration), exercises: [], kind: workoutKind)
             session.healthKitID = workout.uuid
-            session.activeCalories = workout.statistics(for: energyType)?
-                .sumQuantity()?.doubleValue(for: .kilocalorie())
+            session.importedFromHealth = true
+            apply(workout, to: session)
             context.insert(session)
 
             let key = DateKey.string(from: workout.startDate)
@@ -264,46 +308,188 @@ enum HealthKitManager {
         return (new.count, fromOtherApps)
     }
 
-    private static func name(of activity: HKWorkoutActivityType) -> String {
-        switch activity {
-        case .traditionalStrengthTraining, .functionalStrengthTraining: "Strength Training"
-        case .running: "Running"
-        case .walking: "Walking"
-        case .cycling: "Cycling"
-        case .swimming: "Swimming"
-        case .yoga: "Yoga"
-        case .pilates: "Pilates"
-        case .hiking: "Hiking"
-        case .rowing: "Rowing"
-        case .elliptical: "Elliptical"
-        case .highIntensityIntervalTraining: "HIIT"
-        case .coreTraining: "Core Training"
-        case .cardioDance, .socialDance: "Dance"
-        default: "Workout"
+    private static func kind(of workout: HKWorkout) -> WorkoutKind {
+        WorkoutKind(activity: workout.workoutActivityType,
+                    indoor: workout.metadata?[HKMetadataKeyIndoorWorkout] as? Bool)
+    }
+
+    private static func source(of workout: HKWorkout) -> WorkoutDataSource {
+        let product = workout.sourceRevision.productType ?? ""
+        if product.hasPrefix("Watch") { return .appleWatch }
+        if product.hasPrefix("iPhone") { return .iPhone }
+        return .health
+    }
+
+    /// Copies what Health recorded for a workout. Calories from Health are measured, not estimated.
+    private static func apply(_ workout: HKWorkout, to session: WorkoutSession) {
+        if let type = session.kind.distanceType,
+           let meters = workout.statistics(for: type)?.sumQuantity()?.doubleValue(for: .meter()), meters > 0 {
+            session.distanceMeters = meters
+        }
+        if let kcal = workout.statistics(for: energyType)?.sumQuantity()?.doubleValue(for: .kilocalorie()), kcal > 0 {
+            session.activeCalories = kcal
+            session.caloriesEstimated = false
+        }
+        let heartRate = workout.statistics(for: heartRateType)
+        let perMinute = HKUnit.count().unitDivided(by: .minute())
+        session.avgHeartRate = heartRate?.averageQuantity()?.doubleValue(for: perMinute)
+        session.maxHeartRate = heartRate?.maximumQuantity()?.doubleValue(for: perMinute)
+        session.dataSource = source(of: workout)
+    }
+
+    // MARK: Reading measured data
+
+    /// Distance, calories and heart rate other sources (Apple Watch, iPhone) recorded in a time window.
+    /// IronLog's own samples are left out, so its estimate never comes back as a measurement.
+    static func measured(kind: WorkoutKind, start: Date, end: Date) async -> Measured {
+        let notOurs = NSCompoundPredicate(notPredicateWithSubpredicate:
+            HKQuery.predicateForObjects(from: [HKSource.default()]))
+        let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+            HKQuery.predicateForSamples(withStart: start, end: end), notOurs
+        ])
+        func statistics(_ type: HKQuantityType, _ options: HKStatisticsOptions) async -> HKStatistics? {
+            let query = HKStatisticsQueryDescriptor(predicate: .quantitySample(type: type, predicate: predicate),
+                                                    options: options)
+            return try? await query.result(for: store)
+        }
+
+        var result = Measured()
+        if let type = kind.distanceType {
+            result.distanceMeters = await statistics(type, .cumulativeSum)?.sumQuantity()?.doubleValue(for: .meter()) ?? 0
+        }
+        result.calories = await statistics(energyType, .cumulativeSum)?.sumQuantity()?.doubleValue(for: .kilocalorie()) ?? 0
+        let heartRate = await statistics(heartRateType, [.discreteAverage, .discreteMax])
+        let perMinute = HKUnit.count().unitDivided(by: .minute())
+        result.avgHeartRate = heartRate?.averageQuantity()?.doubleValue(for: perMinute)
+        result.maxHeartRate = heartRate?.maximumQuantity()?.doubleValue(for: perMinute)
+        return result
+    }
+
+    /// Fills in a workout's distance, calories and heart rate from Health.
+    /// Returns `true` if Health had anything to add.
+    @discardableResult
+    static func refresh(_ session: WorkoutSession, context: ModelContext) async -> Bool {
+        guard HKHealthStore.isHealthDataAvailable() else { return false }
+        if let id = session.healthKitID {
+            let query = HKSampleQueryDescriptor(predicates: [.workout(HKQuery.predicateForObject(with: id))],
+                                                sortDescriptors: [], limit: 1)
+            guard let workout = try? await query.result(for: store).first else { return false }
+            apply(workout, to: session)
+            try? context.save()
+            return true
+        }
+
+        let end = session.date.addingTimeInterval(Double(max(1, session.durationSeconds)))
+        let measured = await measured(kind: session.kind, start: session.date, end: end)
+        var changed = false
+        if measured.distanceMeters > 0 {
+            session.distanceMeters = measured.distanceMeters
+            session.dataSource = .health
+            changed = true
+        }
+        if measured.calories > 0 {
+            session.activeCalories = measured.calories
+            session.caloriesEstimated = false
+            changed = true
+        }
+        if let average = measured.avgHeartRate {
+            session.avgHeartRate = average
+            session.maxHeartRate = measured.maxHeartRate
+            changed = true
+        }
+        if changed { try? context.save() }
+        return changed
+    }
+
+    /// Fires when Health receives new workouts, distance, energy or heart rate, for example when the
+    /// Watch syncs. Only runs while the stream is being consumed, so it never reads in the background.
+    static func changes() -> AsyncStream<Void> {
+        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            let types: [HKSampleType] = [workoutType, energyType, heartRateType] + distanceTypes
+            let queries = types.map { type in
+                HKObserverQuery(sampleType: type, predicate: nil) { _, completion, error in
+                    if error == nil { continuation.yield() }
+                    completion()
+                }
+            }
+            queries.forEach { store.execute($0) }
+            continuation.onTermination = { _ in queries.forEach { store.stop($0) } }
         }
     }
 
-    private static func save(_ session: WorkoutSession, bodyWeight: Double?) async throws {
+    // MARK: Saving
+
+    /// Finds a workout another source (usually the Watch) recorded for the same time, so IronLog
+    /// links to it instead of adding a duplicate. A bare import of that workout is merged into it.
+    private static func overlappingWorkout(start: Date, end: Date, context: ModelContext) async -> HKWorkout? {
+        let query = HKSampleQueryDescriptor(
+            predicates: [.workout(HKQuery.predicateForSamples(withStart: start, end: end))],
+            sortDescriptors: [SortDescriptor(\.startDate)]
+        )
+        guard let workouts = try? await query.result(for: store),
+              let sessions = try? context.fetch(FetchDescriptor<WorkoutSession>()) else { return nil }
+        let claimed = Dictionary(sessions.compactMap { session in session.healthKitID.map { ($0, session) } },
+                                 uniquingKeysWith: { first, _ in first })
+        let ownDuration = end.timeIntervalSince(start)
+
+        for workout in workouts where workout.sourceRevision.source != HKSource.default() {
+            let overlap = min(end, workout.endDate).timeIntervalSince(max(start, workout.startDate))
+            guard overlap >= 0.5 * min(ownDuration, workout.duration) else { continue }
+            if let owner = claimed[workout.uuid] {
+                guard owner.importedFromHealth, owner.totalSets == 0 else { continue }
+                context.delete(owner)
+            }
+            return workout
+        }
+        return nil
+    }
+
+    private static func save(_ session: WorkoutSession, bodyWeight: Double?, context: ModelContext) async throws {
         let start = session.date
         let seconds = max(1, session.durationSeconds)
         let end = start.addingTimeInterval(Double(seconds))
+        let kind = session.kind
+
+        if let existing = await overlappingWorkout(start: start, end: end, context: context) {
+            session.healthKitID = existing.uuid
+            apply(existing, to: session)
+            return
+        }
 
         let configuration = HKWorkoutConfiguration()
-        configuration.activityType = .traditionalStrengthTraining
-        configuration.locationType = .indoor
+        configuration.activityType = kind.activityType
+        configuration.locationType = kind.isIndoor ? .indoor : .outdoor
+        if kind == .swimming { configuration.swimmingLocationType = .pool }
         let builder = HKWorkoutBuilder(healthStore: store, configuration: configuration, device: .local())
 
         try await builder.beginCollection(at: start)
-        if let bodyWeight, store.authorizationStatus(for: energyType) == .sharingAuthorized {
-            let calories = estimatedActiveCalories(bodyWeight: bodyWeight, durationSeconds: seconds)
-            try await builder.addSamples([HKQuantitySample(
-                type: energyType, quantity: HKQuantity(unit: .kilocalorie(), doubleValue: calories),
-                start: start, end: end,
-                metadata: syncMetadata("\(session.id.uuidString)-energy")
-            )])
+        var samples: [HKSample] = []
+        if let bodyWeight {
+            let calories = estimatedActiveCalories(bodyWeight: bodyWeight, durationSeconds: seconds,
+                                                   met: kind.met(speedKmh: session.speedKmh))
+            session.activeCalories = calories
+            session.caloriesEstimated = true
+            if store.authorizationStatus(for: energyType) == .sharingAuthorized {
+                samples.append(HKQuantitySample(
+                    type: energyType, quantity: HKQuantity(unit: .kilocalorie(), doubleValue: calories),
+                    start: start, end: end,
+                    metadata: syncMetadata("\(session.id.uuidString)-energy")
+                ))
+            }
         }
+        if let meters = session.distanceMeters, meters > 0, let type = kind.distanceType,
+           store.authorizationStatus(for: type) == .sharingAuthorized {
+            samples.append(HKQuantitySample(
+                type: type, quantity: HKQuantity(unit: .meter(), doubleValue: meters),
+                start: start, end: end,
+                metadata: syncMetadata("\(session.id.uuidString)-distance")
+            ))
+        }
+        if !samples.isEmpty { try await builder.addSamples(samples) }
+
         var metadata = syncMetadata(session.id.uuidString)
         metadata[HKMetadataKeyWorkoutBrandName] = session.title
+        metadata[HKMetadataKeyIndoorWorkout] = kind.isIndoor
         try await builder.addMetadata(metadata)
         try await builder.endCollection(at: end)
         _ = try await builder.finishWorkout()

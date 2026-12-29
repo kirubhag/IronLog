@@ -234,6 +234,7 @@ private struct AttendanceSheet: View {
     @Query private var matches: [AttendanceEntry]
     @Query private var sessions: [WorkoutSession]
     @State private var editing: WorkoutSession?
+    @State private var viewing: WorkoutSession?
 
     let dateKey: String
     @State private var status: AttendanceStatus = .workout
@@ -286,6 +287,7 @@ private struct AttendanceSheet: View {
         .presentationDetents([.height(480), .large])
         .presentationDragIndicator(.visible)
         .sheet(item: $editing) { LogSetsSheet(session: $0) }
+        .sheet(item: $viewing) { WorkoutSummarySheet(session: $0) }
         .onAppear {
             guard let entry else { return }
             status = entry.status
@@ -300,13 +302,20 @@ private struct AttendanceSheet: View {
                 Spacer()
                 Text(session.durationText)
             }
-            if session.healthKitID != nil {
-                Text(["From Apple Health", session.caloriesText].compactMap { $0 }.joined(separator: " · "))
+            if session.healthKitID != nil || !session.kind.isStrength {
+                let source = session.dataSource?.label ?? (session.healthKitID != nil ? "From Apple Health" : nil)
+                Text([source, session.distanceText(theme.unit), session.paceText(theme.unit), session.caloriesText]
+                    .compactMap { $0 }.joined(separator: " · "))
             }
             if session.totalSets > 0 {
                 Text("\(session.totalSets) sets · \(theme.unit.volumeLabel(session.totalVolume)) volume logged")
             }
-            if session.healthKitID != nil {
+            if !session.kind.isStrength {
+                Button("View Details") { viewing = session }
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(theme.accent)
+                    .padding(.top, 4)
+            } else if session.healthKitID != nil {
                 Button(session.totalSets == 0 ? "Add Sets" : "Edit Sets") { editing = session }
                     .font(.system(size: 13, weight: .bold))
                     .foregroundStyle(theme.accent)
@@ -381,6 +390,12 @@ private struct ProgressCharts: View {
     @State private var exercise = "Barbell Bench Press"
     @State private var metric: Metric = .oneRepMax
     @State private var editing: WorkoutSession?
+    @State private var viewing: WorkoutSession?
+    @State private var categoryFilter = "All"
+
+    private var filtered: [WorkoutSession] {
+        categoryFilter == "All" ? sessions : sessions.filter { $0.kind.category.name == categoryFilter }
+    }
 
     private var exerciseNames: [String] {
         Set(sessions.flatMap { $0.exercises.map(\.name) }).sorted()
@@ -411,11 +426,13 @@ private struct ProgressCharts: View {
                 chartCard(name: name, names: names, points: points(for: name))
             }
             if !sessions.isEmpty {
+                FilterChips(options: ["All"] + WorkoutCategory.allCases.map(\.name), selection: $categoryFilter)
                 weeklyTime
                 history
             }
         }
         .sheet(item: $editing) { LogSetsSheet(session: $0) }
+        .sheet(item: $viewing) { WorkoutSummarySheet(session: $0) }
     }
 
     /// Covers every workout, including imported ones without sets.
@@ -427,11 +444,16 @@ private struct ProgressCharts: View {
             Text("Workout Minutes per Week")
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(theme.secondary)
-            Chart(sessions.filter { $0.date >= start && $0.date < week.end }) { session in
+            Chart(filtered.filter { $0.date >= start && $0.date < week.end }) { session in
                 BarMark(x: .value("Week", session.date, unit: .weekOfYear),
                         y: .value("Minutes", Double(session.durationSeconds) / 60))
-                    .foregroundStyle(theme.accent)
+                    .foregroundStyle(by: .value("Category", session.kind.category.name))
             }
+            .chartForegroundStyleScale(
+                domain: WorkoutCategory.allCases.map(\.name),
+                range: WorkoutCategory.allCases.map(\.color)
+            )
+            .chartLegend(.hidden)
             .chartXScale(domain: start...week.end)
             .frame(height: 140)
             .environment(\.calendar, calendar)
@@ -511,8 +533,9 @@ private struct ProgressCharts: View {
     private var history: some View {
         VStack(spacing: 8) {
             SectionLabel("Recent Workouts")
-            ForEach(sessions.prefix(10)) { session in
-                HStack {
+            ForEach(filtered.prefix(10)) { session in
+                HStack(spacing: 10) {
+                    KindIcon(kind: session.kind)
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 8) {
                             Text(session.title)
@@ -527,25 +550,30 @@ private struct ProgressCharts: View {
                                     .background(Color.warning.opacity(0.2), in: RoundedRectangle(cornerRadius: 5))
                             }
                         }
-                        Text("\(session.date.formatted(date: .abbreviated, time: .omitted)) · \(session.durationText)")
+                        Text(([session.date.formatted(date: .abbreviated, time: .omitted), session.durationText,
+                               session.distanceText(theme.unit)]).compactMap { $0 }.joined(separator: " · "))
                             .font(.system(size: 12))
                             .foregroundStyle(theme.secondary)
                     }
                     Spacer()
                     VStack(alignment: .trailing, spacing: 2) {
+                        let cardio = !session.kind.isStrength
                         let withoutSets = session.healthKitID != nil && session.totalSets == 0
-                        Text(withoutSets ? session.caloriesText ?? "—" : theme.unit.volumeLabel(session.totalVolume))
+                        Text(cardio || withoutSets ? session.caloriesText ?? "—" : theme.unit.volumeLabel(session.totalVolume))
                             .font(.system(size: 13, weight: .bold))
                             .foregroundStyle(theme.text)
-                        Text(withoutSets ? "Tap to add sets" : "\(session.totalSets) sets")
+                        Text(cardio ? (session.paceText(theme.unit) ?? "Tap for details")
+                             : withoutSets ? "Tap to add sets" : "\(session.totalSets) sets")
                             .font(.system(size: 11))
                             .foregroundStyle(theme.secondary)
                     }
                 }
                 .card()
                 .contentShape(Rectangle())
-                .onTapGesture { if session.healthKitID != nil { editing = session } }
-                .accessibilityAddTraits(session.healthKitID != nil ? .isButton : [])
+                .onTapGesture {
+                    if !session.kind.isStrength { viewing = session } else if session.healthKitID != nil { editing = session }
+                }
+                .accessibilityAddTraits(session.healthKitID != nil || !session.kind.isStrength ? .isButton : [])
             }
         }
     }
